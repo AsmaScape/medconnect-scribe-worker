@@ -1,0 +1,12 @@
+# Exact versions installed on the AI instance (Python 3.12, CPU). llama-cpp-python's CPU wheels:
+#   --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+av==19.0.2
+ctranslate2==4.9.1
+faster-whisper==1.2.1
+httpx==0.29.0
+huggingface-hub==2.5.0
+llama-cpp-python==0.3.38
+numpy==2.5.5
+onnxruntime==1.32.0
+pytest==9.2.0
+pyyaml==6.0.4

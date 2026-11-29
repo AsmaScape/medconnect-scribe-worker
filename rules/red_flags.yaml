@@ -1,0 +1,152 @@
+# Red-flag rules for the consultation scribe (scribe/rules.py).
+#
+# STARTER LIST, NOT CLINICALLY REVIEWED. The clinical supervisor must confirm, change or drop
+# every category, and a native Urdu speaker must check every Urdu and Roman-Urdu term and cue.
+# Bump `version` on every change: it is stored with each consultation's flags.
+#
+# A flag is "a statement that may warrant attention", never a diagnosis or an instruction.
+# Terms are matched on whole words after normalisation (lower case, Urdu letter variants
+# unified, diacritics and punctuation removed). Roman Urdu has many spellings: list the common ones.
+# Quote "yes", "no", "on" and "off": unquoted, YAML reads them as true/false.
+#
+# Besides exact `terms`, a rule can have `near` pairs: a word from list `a` within `within` words of
+# a word from list `b`, in either order ("seene mein BOHAT dard", "pressure on my chest"). A word
+# ending in * matches any word starting with it (phool* -> phoolti, phool rahi).
+version: starter-2026-11-29
+
+context:
+  # Anywhere in the same clause as the term: the statement is denied -> not flagged.
+  negation:
+    en: ["no", not, never, denies, denied, "don't", "doesn't", "didn't", without, none]
+    # Not "na" / "نہ": also the tag in "dard hai na?", which would hide a real complaint.
+    roman_ur: [nahi, nahin, nai, nhi, kabhi nahi, bilkul nahi]
+    ur: [نہیں, کبھی نہیں, بالکل نہیں]
+  # The statement is a hypothetical ("if you get chest pain…") -> not flagged.
+  hypothetical:
+    en: [if, in case, should you, whenever]
+    roman_ur: [agar, agr, jab bhi, aisa ho to]
+    ur: [اگر, جب بھی]
+  # Shown, labelled "uncertain".
+  uncertainty:
+    en: [maybe, perhaps, possibly, might, not sure, i think]
+    roman_ur: [shayad, shaid, lagta hai, pata nahi]
+    ur: [شاید, لگتا ہے]
+  # Shown, labelled "past".
+  historical:
+    en: [last year, years ago, used to, in the past, before, previously, once had]
+    roman_ur: [pehle, pehlay, pichle saal, saal pehle]
+    ur: [پہلے, پچھلے سال, سال پہلے]
+  # Shown, labelled "family" (it's about someone else).
+  family:
+    en: [mother, father, brother, sister, son, daughter, uncle, aunt, grandmother, grandfather, husband, wife]
+    roman_ur: [ammi, ami, abbu, abu, walid, walida, bhai, behen, behan, beta, beti, chacha, mamu, khala, phupho, dada, dadi, nana, nani, shohar, biwi]
+    ur: [امی, ابو, والد, والدہ, بھائی, بہن, بیٹا, بیٹی, چچا, ماموں, خالہ, دادا, دادی, نانا, نانی, شوہر, بیوی]
+  # A "yes" from the patient right after the doctor asks about a term.
+  affirmation:
+    en: ["yes", yeah, yep, right, correct, i do, it does, sometimes]
+    roman_ur: [haan, han, haa, ji, jee, ji haan, bilkul, kabhi kabhi]
+    ur: [ہاں, جی, جی ہاں, بالکل, کبھی کبھی]
+  # A cue's reach ends at these words (and at sentence punctuation).
+  terminators:
+    en: [but, however, although, except]
+    # Not "par" / "پر": also "on" ("seene par bojh").
+    roman_ur: [lekin, magar, laikin]
+    ur: [لیکن, مگر]
+
+rules:
+  - id: chest_pain
+    category: Chest pain or pressure
+    terms:
+      en: [chest pain, chest tightness, tight chest]
+      roman_ur: [seene mein dard, seene par bojh]
+      ur: [سینے میں درد, سینے پر بوجھ]
+    near:
+      - a: [chest, seene, seena, sine, seenay, sina, chhati, chati, dil ke paas, سینے, سینہ, چھاتی, دل کے پاس]
+        b: [pain*, hurt*, ache*, pressure, tight*, heav*, squeez*, dard, dabao, dabaav, bojh, jakra*, jakda*, کھنچاؤ, درد, دباؤ, بوجھ, جکڑ*]
+        within: 4
+
+  - id: breathlessness
+    category: Breathlessness
+    terms:
+      en: [short of breath, shortness of breath, "can't breathe", cannot breathe, breathless]
+      roman_ur: [saans phoolna, saans nahi aa rahi]
+      ur: [سانس نہیں آ رہی]
+    near:
+      - a: [saans, sans, saas, breath, breathing, سانس]
+        b: [phool*, phul*, ukhar*, takleef, takleef*, mushkil, difficult*, trouble, short*, problem, tang, پھول*, اکھڑ*, تکلیف, مشکل]
+        within: 4
+
+  - id: self_harm
+    category: Thoughts of self-harm or suicide
+    terms:
+      en: [kill myself, suicide, suicidal, end my life, ending my life, hurt myself, self harm, want to die, better off dead]
+      roman_ur: [khudkushi, khud ko nuqsan, marna chahta, marna chahti, zindagi khatam, jeene ko dil nahi karta, jeena nahi chahta, jeena nahi chahti, mar jana chahta, mar jana chahti]
+      ur: [خودکشی, خود کو نقصان, مرنا چاہتا, مرنا چاہتی, زندگی ختم, جینے کو دل نہیں کرتا, جینا نہیں چاہتا, جینا نہیں چاہتی]
+
+  - id: collapse
+    category: Fainting, seizure or new confusion
+    terms:
+      en: [fainted, faint, fainting, passed out, blacked out, lost consciousness, seizure, seizures, convulsion, convulsions, confused, confusion]
+      roman_ur: [behosh, beyhosh, chakkar kha kar gira, chakkar kha kar giri, daura, dauray, mirgi, hosh kho]
+      ur: [بے ہوش, بیہوش, دورہ, مرگی, ہوش کھو]
+
+  - id: stroke_signs
+    category: Sudden weakness, face drooping or slurred speech
+    terms:
+      en: [slurred speech, face drooping, one side weak, weakness on one side, sudden weakness]
+      roman_ur: [munh terha, zuban lar khara, ek taraf kamzori, ek taraf sunn]
+      ur: [منہ ٹیڑھا, ایک طرف کمزوری, ایک طرف سن]
+    near:
+      - a: [speech, talking, words, zuban, bolne, bol, face, chehra, munh, arm, bazu, hand, haath, leg, side, taraf, زبان, چہرہ, منہ, بازو, ہاتھ, طرف]
+        b: [slur*, larkhar*, lar khar*, droop*, terha, tedha, ٹیڑھا, numb, sunn, سن, paraly*, falij, فالج]
+        within: 4
+      - a: [arm, bazu, hand, haath, leg, side, taraf, بازو, ہاتھ, طرف]
+        b: [weak*, kamzor*, کمزور*, hil nahi, move]
+        within: 4
+
+  - id: heavy_bleeding
+    category: Heavy bleeding (including in pregnancy)
+    terms:
+      en: [heavy bleeding, vomiting blood, coughing blood, black stool, black stools]
+      roman_ur: [khoon ki ulti, khansi mein khoon, hamal mein khoon]
+      ur: [خون کی الٹی, کھانسی میں خون, حمل میں خون]
+    near:
+      - a: [bleed*, khoon beh*, خون بہ*]
+        b: [heavy, heavily, lot, bohat, zyada, pregnant, pregnancy, hamal, حمل, زیادہ, بہت]
+        within: 4
+      - a: [blood, khoon, خون]
+        b: [vomit*, ulti, الٹی, cough*, khansi, کھانسی, stool*, pakhana, پاخانہ]
+        within: 4
+
+  - id: allergic_reaction
+    category: Allergic reaction
+    terms:
+      en: [allergic reaction, anaphylaxis, hives]
+      roman_ur: [allergy ho gayi, dawa se rash]
+      ur: [الرجی ہو گئی]
+    near:
+      - a: [lip, lips, face, throat, tongue, eyes, hont, chehra, gala, zuban, aankhen, ہونٹ, چہرہ, گلا, زبان]
+        b: [swell*, swollen, suj*, سوج*]
+        within: 4
+
+  - id: worst_headache
+    category: Sudden or "worst ever" headache
+    terms:
+      en: [worst headache, thunderclap headache, worst pain of my life]
+      roman_ur: [zindagi ka sab se bura sar dard]
+      ur: []
+    near:
+      - a: [headache, sar dard, sir dard, sar mein dard, سر درد, سر میں درد]
+        b: [worst, sudden*, achanak, shadeed, severe, thunderclap, unbearable, اچانک, شدید]
+        within: 4
+
+  - id: infant_fever
+    category: Fever in a baby or young child
+    terms:
+      en: [infant fever, newborn fever]
+      roman_ur: [naumolood ko bukhar]
+      ur: [نومولود کو بخار]
+    near:
+      - a: [baby, infant, newborn, toddler, bacha, bachay, bache, bachi, bachchay, bachey, naumolood, mahine ke, بچے, بچہ, بچی, نومولود]
+        b: [fever, feverish, bukhar, temperature, بخار]
+        within: 5

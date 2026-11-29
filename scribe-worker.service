@@ -1,0 +1,14 @@
+[Unit]
+Description=MedConnect consultation scribe (AI worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/opt/scribe-worker
+ExecStart=/opt/scribe-worker/venv/bin/python worker.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
