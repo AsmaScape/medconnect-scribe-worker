@@ -12,6 +12,12 @@ against 37% with Urdu set). So its Hindi score counts as Urdu, and nothing else 
 Lines Whisper was unsure of are kept but marked low-confidence; lines that are most likely
 invented (high no-speech probability and low confidence together) are dropped. The thresholds
 are starting values to tune on the evaluation set.
+
+Live transcription works on a window of the recording (from where the transcript reaches to the
+newest audio): `transcribe(..., offset_ms=…, languages=…)` gives times in the whole recording
+and reuses each channel's language once known (detecting it on a few seconds of speech is
+unreliable). `hold_back` keeps a line that may still be going on at the window's end for the next
+window, so a sentence isn't cut in two.
 """
 import difflib
 import gc
@@ -25,6 +31,11 @@ DROP_NO_SPEECH = 0.6
 DROP_LOGPROB = -1.0
 LOW_LOGPROB = -0.8
 LOW_NO_SPEECH = 0.4
+# Live windows: a line ending this close to the window's end waits for the next window; a window
+# this long is taken as it is. A channel's language is fixed once this much audio was heard.
+HOLD_MS = 1500
+MAX_WINDOW_MS = 75_000
+LANGUAGE_SURE_SECONDS = 8
 # The doctor's microphone can pick up the patient from the speakers: a doctor line overlapping a
 # patient line with (nearly) the same words is that echo, and dropped.
 ECHO_SIMILARITY = 0.6
@@ -61,10 +72,15 @@ class SpeechToText:
         del self.model
         gc.collect()
 
-    def _lines(self, audio: np.ndarray, speaker: str) -> list[Line]:
+    def _lines(self, audio: np.ndarray, speaker: str, *, offset_ms: int = 0, languages: dict | None = None) -> list[Line]:
         if audio.size < SAMPLE_RATE // 2 or float(np.max(np.abs(audio))) < 1e-4:
             return []  # (a silent side: nothing to transcribe)
-        language = self.language(audio)
+        if languages is not None and speaker in languages:
+            language = languages[speaker]
+        else:
+            language = self.language(audio)
+            if languages is not None and audio.size >= LANGUAGE_SURE_SECONDS * SAMPLE_RATE:
+                languages[speaker] = language
         segments, _ = self.model.transcribe(
             audio,
             language=language,
@@ -82,8 +98,8 @@ class SpeechToText:
                 continue
             out.append(Line(
                 speaker=speaker,
-                start_ms=int(s.start * 1000),
-                end_ms=int(s.end * 1000),
+                start_ms=offset_ms + int(s.start * 1000),
+                end_ms=offset_ms + int(s.end * 1000),
                 text=text,
                 lang=language,
                 avg_logprob=round(float(s.avg_logprob), 3),
@@ -91,10 +107,30 @@ class SpeechToText:
             ))
         return out
 
-    def transcribe(self, doctor: np.ndarray, patient: np.ndarray, stereo: bool) -> list[Line]:
+    def transcribe(self, doctor: np.ndarray, patient: np.ndarray, stereo: bool, *, offset_ms: int = 0,
+                   languages: dict | None = None) -> list[Line]:
+        """Both channels (already cut to the window that starts `offset_ms` into the recording)."""
+        kw = {"offset_ms": offset_ms, "languages": languages}
         if not stereo:
-            return self._lines(doctor, "unknown")
-        return merge(self._lines(doctor, "doctor"), self._lines(patient, "patient"))
+            return self._lines(doctor, "unknown", **kw)
+        return merge(self._lines(doctor, "doctor", **kw), self._lines(patient, "patient", **kw))
+
+
+def window(track: np.ndarray, start_ms: int) -> np.ndarray:
+    """The track from `start_ms` on."""
+    return track[start_ms * SAMPLE_RATE // 1000:]
+
+
+def hold_back(lines: list[Line], window_end_ms: int, window_start_ms: int) -> tuple[list[Line], int]:
+    """(lines to keep now, where the transcript now reaches). A line ending within HOLD_MS of
+    the window's end may still be going on: it and everything after it wait for the next
+    window — unless the window is already long (the speaker never paused)."""
+    if window_end_ms - window_start_ms >= MAX_WINDOW_MS:
+        return lines, window_end_ms
+    cut = next((i for i, line in enumerate(lines) if line.end_ms >= window_end_ms - HOLD_MS), None)
+    if cut is None:
+        return lines, window_end_ms
+    return lines[:cut], max(window_start_ms, lines[cut].start_ms)
 
 
 def _overlaps(a: Line, b: Line) -> bool:
@@ -113,11 +149,28 @@ def merge(doctor: list[Line], patient: list[Line]) -> list[Line]:
     return sorted(kept + patient, key=lambda line: (line.start_ms, line.speaker != "doctor"))
 
 
-def numbered(lines: list[Line]) -> list[dict]:
-    """The transcript as the server takes it: S001, S002, … in time order."""
+def as_dicts(lines: list[Line]) -> list[dict]:
+    """Lines as the server takes them during the call (it numbers them)."""
     return [
         {
-            "seg_id": f"S{i + 1:03d}",
+            "speaker": line.speaker,
+            "start_ms": line.start_ms,
+            "end_ms": max(line.end_ms, line.start_ms),
+            "text": line.text[:2000],
+            "lang": (line.lang or None) and line.lang[:8],
+            "avg_logprob": line.avg_logprob,
+            "low_confidence": line.low_confidence,
+        }
+        for line in lines
+    ]
+
+
+def numbered(lines: list[Line], first: int = 1) -> list[dict]:
+    """The transcript as the server takes it at the end: S001, S002, … in time order (numbers
+    continue after the live transcript's)."""
+    return [
+        {
+            "seg_id": f"S{i + first:03d}",
             "speaker": line.speaker,
             "start_ms": line.start_ms,
             "end_ms": max(line.end_ms, line.start_ms),

@@ -1,14 +1,19 @@
 # MedConnect scribe worker
 
 The AI side of MedConnect's consultation scribe. It runs on its own machine, asks MedConnect for
-recorded consultations (outgoing HTTPS only, with a secret worker token), and sends back:
+work (outgoing HTTPS only, with a secret worker token), and sends back:
 
-- the **transcript**: speech to text with faster-whisper, one channel per speaker (doctor left,
-  patient right);
-- **red-flag candidates**: a rules engine with English, Urdu and Roman-Urdu terms and context cues
-  (`rules/red_flags.yaml`, a starter list for clinical and native-speaker review);
-- **draft notes and a summary**: a small local model (Qwen2.5-1.5B-Instruct, GGUF, llama.cpp),
-  each line citing the transcript lines it came from.
+- **live, during the call**: the transcript of each new 30-second audio piece (speech to text with
+  faster-whisper, one channel per speaker: doctor left, patient right). MedConnect's server runs
+  its red-flag rules and the doctor's allergy / medicine / history checks on every new line, so
+  alerts reach the doctor within about a minute of something being said;
+- **at the end**: the rest of the transcript, **draft notes and a summary** from a local model
+  (Qwen3-4B-Instruct, GGUF, llama.cpp; each line citing the transcript lines it came from), and
+  the model's **red-flag suggestions** (it catches indirect phrasings the rules miss).
+
+The red-flag rules themselves live on the server (medconnect-backend, app/data/clinical/), so
+they work even when this worker's model fails; the doctor's panel says plainly when this worker
+is offline.
 
 Nothing goes to an outside AI service. MedConnect deletes the audio once the result is in, and
 the transcript once the doctor has reviewed the notes (or after 24 hours).
@@ -17,13 +22,15 @@ the transcript once the doctor has reviewed the notes (or after 24 hours).
 
 | Path | What |
 |---|---|
-| `worker.py` | The polling loop: claim a job, process it, send the result or report a failure |
+| `worker.py` | The polling loop: live windows first, then finished recordings; `--file` / `--live-file` tests |
 | `scribe/audio.py` | Joins the 30 s pieces, decodes them (ffmpeg), splits the two channels |
-| `scribe/asr.py` | Speech to text per channel, low-confidence marking, echo removal, S001… numbering |
-| `scribe/rules.py` | The red-flag rules engine |
-| `scribe/notes.py` | Draft notes and summary with the local model, held to a JSON schema |
-| `rules/red_flags.yaml` | Rule terms and context cues (versioned) |
-| `tests/` | `python -m pytest tests` (rules; no models needed) |
+| `scribe/asr.py` | Speech to text per channel (whole recording or a live window), low-confidence marking, echo removal, numbering |
+| `scribe/notes.py` | Draft notes and summary, and red-flag suggestions, with the local model |
+| `tests/` | `python -m pytest tests` (live window logic; no models needed) |
+
+Memory: on a 4 GB machine only one model fits at a time. The speech model stays loaded while calls
+are recorded and is released before the note model loads; a long final job delays live work for
+other calls until it finishes. A bigger machine (8 vCPU / 16 GB) can run `LIVE_LLM=1`.
 
 ## Set up (Ubuntu)
 
