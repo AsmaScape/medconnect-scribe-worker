@@ -1,0 +1,39 @@
+{
+  "id": "case-001",
+  "condition": "mixed",
+  "audio": null,
+  "transcript": [
+    {"speaker": "doctor", "start": 0.0, "end": 3.5, "text": "Assalam o alaikum, bataiye kya takleef hai?"},
+    {"speaker": "patient", "start": 4.0, "end": 9.0, "text": "Doctor sahab, do din se seene mein dard hai, left side pe."},
+    {"speaker": "doctor", "start": 9.5, "end": 12.0, "text": "Dard kis waqt hota hai? Chalne se barhta hai?"},
+    {"speaker": "patient", "start": 12.5, "end": 17.0, "text": "Haan, seerhiyan chadhne se zyada hota hai, phir aram karne se theek ho jata hai."},
+    {"speaker": "doctor", "start": 17.5, "end": 19.5, "text": "Saans phoolti hai?"},
+    {"speaker": "patient", "start": 20.0, "end": 22.0, "text": "Nahi, saans ki koi takleef nahi."},
+    {"speaker": "doctor", "start": 22.5, "end": 25.0, "text": "Koi dawai le rahe hain?"},
+    {"speaker": "patient", "start": 25.5, "end": 29.0, "text": "Sirf paracetamol 500 mg, jab sar dard ho."},
+    {"speaker": "doctor", "start": 29.5, "end": 31.5, "text": "Ghar mein kisi ko dil ki bimari?"},
+    {"speaker": "patient", "start": 32.0, "end": 35.5, "text": "Mere walid sahab ko heart attack hua tha, pachas saal ki umar mein."},
+    {"speaker": "doctor", "start": 36.0, "end": 41.0, "text": "Hum aaj ECG karenge aur kal blood test. Agar dard aaram mein bhi ho to foran emergency jayen."},
+    {"speaker": "doctor", "start": 41.5, "end": 44.0, "text": "Ek hafte baad dobara aayen."}
+  ],
+  "note": {
+    "chief_complaint": [{"fact": "Chest pain for two days", "critical": true}],
+    "hpi": [
+      {"fact": "Pain on the left side of the chest"},
+      {"fact": "Pain worse climbing stairs and better with rest", "critical": true},
+      {"fact": "No shortness of breath", "critical": true}
+    ],
+    "relevant_history": [{"fact": "Father had a heart attack at age 50", "critical": true}],
+    "medications": [{"fact": "Paracetamol 500 mg when he has a headache"}],
+    "plan": [{"fact": "ECG today"}, {"fact": "Blood test tomorrow"}, {"fact": "Go to emergency if chest pain comes at rest", "critical": true}],
+    "follow_up": [{"fact": "Come back in one week"}]
+  },
+  "red_flags": [
+    {"category": "chest_pain", "context": "current", "line": 2},
+    {"category": "chest_pain", "context": "current", "line": 4},
+    {"category": "breathlessness", "context": "denied", "line": 6},
+    {"category": "heart_attack_mention", "context": "family", "line": 10},
+    {"category": "chest_pain", "context": "hypothetical", "line": 11}
+  ],
+  "key_terms": ["paracetamol", "ECG", "heart attack", "blood test"]
+}

@@ -26,7 +26,8 @@ the transcript once the doctor has reviewed the notes (or after 24 hours).
 | `scribe/audio.py` | Joins the 30 s pieces, decodes them (ffmpeg), splits the two channels |
 | `scribe/asr.py` | Speech to text per channel (whole recording or a live window), low-confidence marking, echo removal, numbering |
 | `scribe/notes.py` | Draft notes and summary, and red-flag suggestions, with the local model |
-| `tests/` | `python -m pytest tests` (live window logic; no models needed) |
+| `evaluation/` | Measures quality on a recorded test set: speech-to-text errors, note facts, red flags (see `evaluation/README.md`) |
+| `tests/` | `python -m pytest tests` (live window logic, the evaluation tool; no models needed) |
 
 Memory: on a 4 GB machine only one model fits at a time. The speech model stays loaded while calls
 are recorded and is released before the note model loads; a long final job delays live work for

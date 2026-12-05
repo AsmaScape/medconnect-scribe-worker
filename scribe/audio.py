@@ -11,7 +11,9 @@ from pathlib import Path
 import numpy as np
 
 SAMPLE_RATE = 16_000
-EXTENSIONS = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a"}
+EXTENSIONS = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a",
+              # local files only (the evaluation tool, worker.py --file): the server sends the above
+              "audio/wav": ".wav", "audio/flac": ".flac", "audio/mpeg": ".mp3"}
 # Left and right this alike = one mono source copied to both (no speaker separation possible).
 SAME_CHANNEL_TOLERANCE = 1e-3
 
