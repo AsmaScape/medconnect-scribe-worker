@@ -13,7 +13,10 @@ Writes into the run's folder:
 
 Red flags: --backend points at medconnect-backend so the server's own red-flag rules run on the
 transcript (as they do during a call), alone and together with the AI model's suggestions (the
-doctor sees both). Without it only the AI model's suggestions are scored. Run this with a Python
+doctor sees both). Without it only the AI model's suggestions are scored. --backend also runs the
+server's medicine / number check on every note line ("server warns: …" in mark_lines.csv, and
+how many lines it warns about in the report): marked lines then show how often its warnings
+were right. Run this with a Python
 that has the backend's packages (e.g. medconnect-backend/venv/bin/python); scoring needs no
 models.
 """
@@ -64,15 +67,25 @@ class RulesEngine:
         with tempfile.TemporaryDirectory() as empty, _in_folder(empty):
             try:
                 from app.services.clinical import analysis, red_flags
+                try:
+                    from app.services import scribe_check
+                    scribe_check.unverified_terms("", [])  # (loads its lists inside the empty folder)
+                except ImportError:  # (a backend from before the check)
+                    scribe_check = None
             except ImportError as e:
                 raise SystemExit(f"--backend: can't load the backend's rules ({e}). Run with the backend's Python "
                                  f"(medconnect-backend/venv/bin/python).") from None
         self.analysis = analysis
+        self.scribe_check = scribe_check
         self.rules = red_flags.load()
         self.version = self.rules.version
 
     def categories(self) -> set[str]:
         return set(self.rules.categories())
+
+    def unverified(self, text: str, cited: list[str]) -> list[str] | None:
+        """The server's warning for a note line (None if this backend hasn't the check)."""
+        return self.scribe_check.unverified_terms(text, cited) if self.scribe_check else None
 
     def flags(self, segments: list[dict], ai_flags: list[dict] | None = None) -> list[dict]:
         result = self.analysis.analyse(segments, None, ai_flags=ai_flags or [])
@@ -181,6 +194,8 @@ def aggregate_notes(per_case: list[dict]) -> dict | None:
         "person_critical_recall": _rate(sum(crit_marks), len(crit_marks)),
         "lines": sum(r["lines"] for r in rows),
         "lines_with_issues": sum(r["lines_with_issues"] for r in rows),
+        "lines_server_warns": (sum(r["lines_server_warns"] for r in rows)
+                               if all(r.get("lines_server_warns") is not None for r in rows) else None),
         "lines_in_fields_not_discussed": sum(r["lines_in_fields_not_discussed"] for r in rows),
         "person_marked_lines": len(line_marks),
         "person_supported": _rate(sum(line_marks), len(line_marks)),
@@ -265,6 +280,15 @@ def score_case(case: Case, result: dict, engine: RulesEngine | None, fact_marks:
     if result.get("notes_done"):
         facts = [{"field": f.field, "fact": f.fact, "critical": f.critical} for f in case.facts]
         n = note_scores(facts, result.get("items", []), segments)
+        text_of = {s["seg_id"]: s["text"] for s in segments}
+        n["lines_server_warns"] = None
+        if engine is not None and engine.scribe_check is not None:
+            n["lines_server_warns"] = 0
+            for c in n["checked"]:
+                warned = engine.unverified(c["text"], [text_of[i] for i in c.get("seg_ids", []) if i in text_of])
+                if warned:
+                    c["issues"].append("server warns: " + ", ".join(warned))
+                    n["lines_server_warns"] += 1
         fm, cm, lm = [], [], []
         for m in n.pop("matched"):
             key = (case.id, m["field"], m["fact"])
@@ -346,15 +370,16 @@ def report(name: str, config: dict, groups: dict, flags: dict | None, spd: dict,
                   "no / nahi / نہیں … in the reference that the AI also wrote; a lost one turns \"no chest pain\" into \"chest pain\".", ""]
     if any(groups[c]["notes"] for c in conditions):
         lines += ["## Draft notes", "",
-                  "| Condition | Cases | Reference facts | Found (automatic estimate) | Critical found (automatic) | Found (marked by a person) | Note lines | Lines with automatic issues | Lines in fields nobody discussed | Supported (marked by a person) |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
+                  "| Condition | Cases | Reference facts | Found (automatic estimate) | Critical found (automatic) | Found (marked by a person) | Note lines | Lines with automatic issues | Lines the server warns about | Lines in fields nobody discussed | Supported (marked by a person) |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for c in conditions:
             n = groups[c]["notes"]
             if n:
                 person = f"{_pct(n['person_recall'])} of {n['person_marked_facts']} marked" if n["person_marked_facts"] else "not marked yet"
                 supported = f"{_pct(n['person_supported'])} of {n['person_marked_lines']} marked" if n["person_marked_lines"] else "not marked yet"
                 lines.append(f"| {c} | {n['cases']} | {n['facts']} | {_pct(n['auto_recall'])} | {_pct(n['critical_auto_recall'])} of {n['critical']} | "
-                             f"{person} | {n['lines']} | {n['lines_with_issues']} | {n['lines_in_fields_not_discussed']} | {supported} |")
+                             f"{person} | {n['lines']} | {n['lines_with_issues']} | {_num(n.get('lines_server_warns'))} | "
+                             f"{n['lines_in_fields_not_discussed']} | {supported} |")
         lines += ["", f"Mark `{FACT_SHEET}` and `{LINE_SHEET}` (yes / partly / no) and score again for the real figures; "
                   "the automatic estimate only checks words and numbers.", ""]
     if flags:

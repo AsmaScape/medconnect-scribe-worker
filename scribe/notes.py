@@ -1,15 +1,18 @@
 """Draft notes and a short summary from the transcript, with a small local model (llama.cpp).
 
 The model writes English notes whatever language was spoken, and every line must cite the
-transcript lines (S001, …) it comes from. Its reply is held to valid JSON while it's generated
+transcript lines (S001, …, or F001, … in the final transcript) it comes from. Its reply is held to valid JSON while it's generated
 (llama.cpp's JSON grammar) and its shape is checked here; the server checks again (unsupported
 lines are marked, assessment/plan/follow-up must cite the doctor). The shape is shown to the
 model as an example rather than enforced token by token: held to the full schema, small models
 take the cheapest path and return every list empty. It never sees anything but
 the transcript, and it runs on this machine: nothing goes to an outside AI service.
 
-A transcript too long for the model's context is split into parts; their notes are joined.
+A transcript too long for the model's context is split into parts that overlap by a few lines
+(a fact said across a cut is then wholly inside one part); their notes are joined, and a line
+repeated by two parts (the same words, or nearly) is kept once.
 """
+import difflib
 import gc
 import json
 import logging
@@ -21,12 +24,16 @@ logger = logging.getLogger(__name__)
 FIELDS = ("summary", "chief_complaint", "hpi", "relevant_history", "medications", "allergies",
           "assessment", "plan", "follow_up")
 # Tokens the model sees at once: instructions + transcript + reply. Bigger needs more memory
-# (a 4B model at 8192 doesn't fit beside itself in 4 GB of RAM); a longer transcript is split.
-CONTEXT = int(os.environ.get("NOTE_CONTEXT", "8192"))
+# (a 4B model at 8192 peaked at 3.5 GB on the 3.7 GB machine); a longer transcript is split.
+DEFAULT_CONTEXT = 4096
 REPLY_TOKENS = 1500
+# Each part after the first starts with the end of the one before: about this share of a part.
+OVERLAP_SHARE = 0.15
+# Two lines of one field this alike (difflib ratio, ignoring case) are the same line.
+SAME_LINE = 0.85
 SUMMARY_MAX = 4
 ITEMS_MAX_PER_FIELD = 12
-_SEG = re.compile(r"^S\d{3,4}$")
+_SEG = re.compile(r"^[SF]\d{3,4}$")  # a live (S001) or final (F001) transcript line
 # Lines that only say nothing was found ("None", "N/A", "Not mentioned"): dropped.
 _EMPTY = re.compile(r"^(none|nil|n/?a|not (mentioned|discussed|stated|reported)|no(ne)? (known|reported))\.?$", re.I)
 
@@ -72,16 +79,23 @@ Reply with one JSON object and nothing else. It has exactly these keys, each a l
 {"summary": [{"text": "<sentence>", "seg_ids": ["<id>", "<id>"]}], "chief_complaint": [{"text": "<sentence>", "seg_ids": ["<id>"]}], "hpi": [...], "relevant_history": [...], "medications": [...], "allergies": [...], "assessment": [...], "plan": [...], "follow_up": [...]}"""
 
 
+def context_size() -> int:
+    """NOTE_CONTEXT, read when the model is loaded: the worker reads its .env after importing
+    this module, so a value read at import would ignore it."""
+    return int(os.environ.get("NOTE_CONTEXT", str(DEFAULT_CONTEXT)))
+
+
 def _transcript(segments: list[dict]) -> str:
     who = {"doctor": "Doctor", "patient": "Patient"}
     return "\n".join(f"[{s['seg_id']}] {who.get(s['speaker'], 'Speaker')}: {s['text']}" for s in segments)
 
 
 class NoteWriter:
-    def __init__(self, model_path: str, threads: int):
+    def __init__(self, model_path: str, threads: int, context: int | None = None):
         from llama_cpp import Llama
 
-        self.llm = Llama(model_path=model_path, n_ctx=CONTEXT, n_threads=threads, n_batch=256, verbose=False)
+        self.context = context or context_size()
+        self.llm = Llama(model_path=model_path, n_ctx=self.context, n_threads=threads, n_batch=256, verbose=False)
 
     def close(self) -> None:
         del self.llm
@@ -92,17 +106,8 @@ class NoteWriter:
 
     def _parts(self, segments: list[dict]) -> list[list[dict]]:
         """Split the transcript so each part (with the instructions and the reply) fits."""
-        budget = CONTEXT - REPLY_TOKENS - self._tokens(SYSTEM) - 200
-        parts: list[list[dict]] = [[]]
-        used = 0
-        for seg in segments:
-            cost = self._tokens(_transcript([seg])) + 1
-            if parts[-1] and used + cost > budget:
-                parts.append([])
-                used = 0
-            parts[-1].append(seg)
-            used += cost
-        return [p for p in parts if p]
+        budget = self.context - REPLY_TOKENS - self._tokens(SYSTEM) - 200
+        return split_parts([self._tokens(_transcript([seg])) + 1 for seg in segments], segments, budget)
 
     def _write(self, segments: list[dict]) -> dict:
         reply = self.llm.create_chat_completion(
@@ -135,6 +140,30 @@ class NoteWriter:
         return _merge(items), problems
 
 
+def split_parts(costs: list[int], segments: list[dict], budget: int) -> list[list[dict]]:
+    """Parts of at most `budget` tokens (a line longer than that is a part of its own). Each
+    part after the first starts again at the last lines of the one before, up to OVERLAP_SHARE
+    of the budget, so what was said across a cut is wholly inside one part."""
+    overlap = int(budget * OVERLAP_SHARE)
+    parts: list[list[dict]] = []
+    start = 0
+    while start < len(segments):
+        end, used = start, 0
+        while end < len(segments) and (end == start or used + costs[end] <= budget):
+            used += costs[end]
+            end += 1
+        parts.append(segments[start:end])
+        if end >= len(segments):
+            break
+        # Step back over the last lines of this part, but always move forward.
+        back, carried = end, 0
+        while back - 1 > start and carried + costs[back - 1] <= overlap:
+            back -= 1
+            carried += costs[back]
+        start = back
+    return parts
+
+
 def clean(data: dict, known: set[str]) -> list[dict]:
     """The model's reply as note items: known fields, real text, only line ids that exist."""
     out = []
@@ -156,16 +185,34 @@ def clean(data: dict, known: set[str]) -> list[dict]:
     return out
 
 
+_NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+_NEGATION = re.compile(r"\b(no|not|never|denies|denied|without|none|nothing)\b|n't\b")
+
+
+def _same(a: str, b: str) -> bool:
+    """The same line in other words. Never when the numbers or a negation differ: "500 mg" and
+    "250 mg", or "chest pain" and "no chest pain", are nearly the same text but not the same fact."""
+    a, b = a.lower(), b.lower()
+    if a == b:
+        return True
+    if sorted(_NUMBER.findall(a)) != sorted(_NUMBER.findall(b)):
+        return False
+    if sorted(m.group(0) for m in _NEGATION.finditer(a)) != sorted(m.group(0) for m in _NEGATION.finditer(b)):
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= SAME_LINE
+
+
 def _merge(items: list[dict]) -> list[dict]:
-    """One list in field order, without repeated lines (several parts can say the same thing)."""
-    seen: set[tuple[str, str]] = set()
+    """One list in field order, without repeated lines: overlapping parts can say the same
+    thing, in the same or nearly the same words. A repeat's cited lines join the first one's."""
     by_field: dict[str, list[dict]] = {f: [] for f in FIELDS}
     for item in items:
-        key = (item["field"], item["text"].lower())
-        if key in seen:
+        kept = by_field[item["field"]]
+        twin = next((k for k in kept if _same(k["text"], item["text"])), None)
+        if twin is not None:
+            twin["seg_ids"] = sorted(set(twin["seg_ids"]) | set(item["seg_ids"]))
             continue
-        seen.add(key)
-        by_field[item["field"]].append({k: item[k] for k in ("field", "text", "seg_ids")})
+        kept.append({"field": item["field"], "text": item["text"], "seg_ids": list(item["seg_ids"])})
     by_field["summary"] = by_field["summary"][:SUMMARY_MAX]
     return [i for f in FIELDS for i in by_field[f]]
 
@@ -204,6 +251,7 @@ def suggest_flags(writer: "NoteWriter", segments: list[dict], categories: dict[s
             if not isinstance(f, dict) or f.get("category") not in categories:
                 continue
             ids = [i for i in dict.fromkeys(str(x) for x in f.get("seg_ids") or []) if i in speaker][:5]
-            if any(speaker[i] in ("patient", "unknown") for i in ids):
+            if any(speaker[i] in ("patient", "unknown") for i in ids) and not any(
+                    g["rule_id"] == f["category"] and g["seg_ids"] == ids for g in flags):  # (overlapping parts)
                 flags.append({"rule_id": f["category"], "category": categories[f["category"]], "seg_ids": ids, "labels": []})
     return flags, problems

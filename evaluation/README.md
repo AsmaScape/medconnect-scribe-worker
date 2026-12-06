@@ -10,7 +10,7 @@ It measures three things, overall and for each language condition (English, Urdu
 | What | Figures |
 |---|---|
 | **Speech to text** | word error rate (WER, plus a lenient WER that forgives Roman Urdu spelling variants), character error rate (CER, fairer for Urdu script), negation words kept (*nahi*, *no*, *never*…: losing one turns "no chest pain" into "chest pain"), key terms heard (medicines, doses, symptoms), share of Hindi (Devanagari) script, lines where nobody spoke, right speaker |
-| **Draft notes** | reference facts found (an automatic estimate, then a person's marks), note lines with automatic issues (no citation, a cited line that doesn't exist, a doctor-only field with no doctor line cited, a number not in the cited lines), lines in fields nobody discussed |
+| **Draft notes** | reference facts found (an automatic estimate, then a person's marks), note lines with automatic issues (no citation, a cited line that doesn't exist, a doctor-only field with no doctor line cited, a number not in the cited lines), lines the server warns about (its medicine / number check), lines in fields nobody discussed |
 | **Red flags** | for the server's word rules, the AI model and both together: recall, precision, false alarms on *traps* (a symptom denied, a hypothetical, the past or a relative), right line, by category |
 
 It also reports speed (speech-to-text time against audio length, note-writing time) and peak
@@ -179,7 +179,9 @@ person to fill in. Open them in Excel or LibreOffice:
 - **`mark_facts.csv`**: for each reference fact, say in `found_by_person` whether the notes
   contain it.
 - **`mark_lines.csv`**: for each note line, say in `supported_by_person` whether the
-  transcript lines it cites support it.
+  transcript lines it cites support it. With `--backend`, the `automatic_issues` column also
+  shows the server's own warning ("server warns: 500 mg, amoxicillin": a medicine or number the
+  cited lines don't contain), so the marks show how often that warning is right.
 
 Answer `yes`, `partly` or `no` in both sheets. Then score again: the marked figures replace the
 automatic estimates in the report. Marks are kept when the sheets are rewritten.

@@ -5,6 +5,13 @@ right = patient (a mono recording gives "unknown"). Settings follow the technica
 VAD on (silence is where Whisper invents text), no conditioning on the previous text (stops
 runaway repetition).
 
+Each stretch of speech is transcribed on its own: VAD finds where someone speaks, stretches
+less than JOIN_GAP_S apart are joined (up to MAX_STRETCH_S), and Whisper gets one stretch at a
+time. faster-whisper's own VAD option instead glues all the speech together into 30-second
+blocks; on a channel that is silent while the other person talks, Whisper then skipped whole
+sentences (6 of 48 in our FLEURS test; transcribing stretch by stretch lost none, and WER fell
+from 30.5% to 23.7%, for about 40% more time).
+
 Language: Urdu or English only, chosen per channel. Whisper can't tell spoken Urdu from Hindi:
 left to itself it called 84 of 100 FLEURS Urdu clips Hindi and wrote Devanagari (143% WER
 against 37% with Urdu set). So its Hindi score counts as Urdu, and nothing else is allowed.
@@ -18,9 +25,13 @@ newest audio): `transcribe(..., offset_ms=…, languages=…)` gives times in th
 and reuses each channel's language once known (detecting it on a few seconds of speech is
 unreliable). `hold_back` keeps a line that may still be going on at the window's end for the next
 window, so a sentence isn't cut in two.
+
+`transcribe(..., between=f)` calls f after each stretch: the worker's final pass uses it to give
+live calls priority and to stop at its time limit (f raises).
 """
 import difflib
 import gc
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,6 +50,12 @@ LANGUAGE_SURE_SECONDS = 8
 # The doctor's microphone can pick up the patient from the speakers: a doctor line overlapping a
 # patient line with (nearly) the same words is that echo, and dropped.
 ECHO_SIMILARITY = 0.6
+# Stretches of speech: a pause this long ends one (VAD), stretches closer than JOIN_GAP_S are
+# transcribed together, but never more than MAX_STRETCH_S at once (Whisper's window is 30 s).
+MIN_SILENCE_MS = 500
+SPEECH_PAD_MS = 300
+JOIN_GAP_S = 1.0
+MAX_STRETCH_S = 28.0
 
 
 @dataclass
@@ -72,7 +89,8 @@ class SpeechToText:
         del self.model
         gc.collect()
 
-    def _lines(self, audio: np.ndarray, speaker: str, *, offset_ms: int = 0, languages: dict | None = None) -> list[Line]:
+    def _lines(self, audio: np.ndarray, speaker: str, *, offset_ms: int = 0, languages: dict | None = None,
+               between: Callable[[], None] | None = None) -> list[Line]:
         if audio.size < SAMPLE_RATE // 2 or float(np.max(np.abs(audio))) < 1e-4:
             return []  # (a silent side: nothing to transcribe)
         if languages is not None and speaker in languages:
@@ -81,39 +99,60 @@ class SpeechToText:
             language = self.language(audio)
             if languages is not None and audio.size >= LANGUAGE_SURE_SECONDS * SAMPLE_RATE:
                 languages[speaker] = language
-        segments, _ = self.model.transcribe(
-            audio,
-            language=language,
-            beam_size=self.beam_size,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            condition_on_previous_text=False,
-        )
         out = []
-        for s in segments:
-            text = s.text.strip()
-            if not text:
-                continue
-            if s.no_speech_prob > DROP_NO_SPEECH and s.avg_logprob < DROP_LOGPROB:
-                continue
-            out.append(Line(
-                speaker=speaker,
-                start_ms=offset_ms + int(s.start * 1000),
-                end_ms=offset_ms + int(s.end * 1000),
-                text=text,
-                lang=language,
-                avg_logprob=round(float(s.avg_logprob), 3),
-                low_confidence=s.avg_logprob < LOW_LOGPROB or s.no_speech_prob > LOW_NO_SPEECH,
-            ))
+        for start, end in self._stretches(audio):
+            segments, _ = self.model.transcribe(
+                audio[start:end],
+                language=language,
+                beam_size=self.beam_size,
+                vad_filter=False,  # (already speech)
+                condition_on_previous_text=False,
+            )
+            at_ms = offset_ms + start * 1000 // SAMPLE_RATE
+            for s in segments:
+                text = s.text.strip()
+                if not text:
+                    continue
+                if s.no_speech_prob > DROP_NO_SPEECH and s.avg_logprob < DROP_LOGPROB:
+                    continue
+                out.append(Line(
+                    speaker=speaker,
+                    start_ms=at_ms + int(s.start * 1000),
+                    end_ms=at_ms + int(s.end * 1000),
+                    text=text,
+                    lang=language,
+                    avg_logprob=round(float(s.avg_logprob), 3),
+                    low_confidence=s.avg_logprob < LOW_LOGPROB or s.no_speech_prob > LOW_NO_SPEECH,
+                ))
+            if between:
+                between()
         return out
 
+    def _stretches(self, audio: np.ndarray) -> list[tuple[int, int]]:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        found = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=MIN_SILENCE_MS, speech_pad_ms=SPEECH_PAD_MS))
+        return join_stretches([(t["start"], t["end"]) for t in found])
+
     def transcribe(self, doctor: np.ndarray, patient: np.ndarray, stereo: bool, *, offset_ms: int = 0,
-                   languages: dict | None = None) -> list[Line]:
+                   languages: dict | None = None, between: Callable[[], None] | None = None) -> list[Line]:
         """Both channels (already cut to the window that starts `offset_ms` into the recording)."""
-        kw = {"offset_ms": offset_ms, "languages": languages}
+        kw = {"offset_ms": offset_ms, "languages": languages, "between": between}
         if not stereo:
             return self._lines(doctor, "unknown", **kw)
         return merge(self._lines(doctor, "doctor", **kw), self._lines(patient, "patient", **kw))
+
+
+def join_stretches(stretches: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """(start, end) sample ranges of speech, in order: those less than JOIN_GAP_S apart joined,
+    as long as the result stays within MAX_STRETCH_S (a longer single stretch stays as it is)."""
+    out: list[tuple[int, int]] = []
+    for start, end in stretches:
+        if out and start - out[-1][1] < JOIN_GAP_S * SAMPLE_RATE and end - out[-1][0] <= MAX_STRETCH_S * SAMPLE_RATE:
+            out[-1] = (out[-1][0], end)
+        else:
+            out.append((start, end))
+    return out
 
 
 def window(track: np.ndarray, start_ms: int) -> np.ndarray:
@@ -165,12 +204,12 @@ def as_dicts(lines: list[Line]) -> list[dict]:
     ]
 
 
-def numbered(lines: list[Line], first: int = 1) -> list[dict]:
+def numbered(lines: list[Line], first: int = 1, prefix: str = "S") -> list[dict]:
     """The transcript as the server takes it at the end: S001, S002, … in time order (numbers
-    continue after the live transcript's)."""
+    continue after the live transcript's); the final transcript is F001, F002, …"""
     return [
         {
-            "seg_id": f"S{i + first:03d}",
+            "seg_id": f"{prefix}{i + first:03d}",
             "speaker": line.speaker,
             "start_ms": line.start_ms,
             "end_ms": max(line.end_ms, line.start_ms),

@@ -369,3 +369,29 @@ def test_the_server_rules_score_the_example():
     flags = engine.flags(case.segments())
     assert "chest_pain" in {f["category"] for f in flags}
     assert "breathlessness" not in {f["category"] for f in flags}  # "Nahi, saans ki koi takleef nahi"
+
+
+def test_the_server_medicine_and_number_check_is_counted(tmp_path):
+    try:
+        engine = score_module.RulesEngine(BACKEND)
+    except SystemExit as e:
+        pytest.skip(f"backend rules not available here: {e}")
+    if engine.scribe_check is None:
+        pytest.skip("this backend has no medicine / number check")
+    assert engine.unverified("Amoxicillin 500 mg.", ["Paracetamol le lein."]) == ["500 mg", "Amoxicillin"]
+    case = load_case(EXAMPLE / "case-001")
+    out = tmp_path / "run"
+
+    class Writer:
+        def write(self, segments):
+            return [{"field": "medications", "text": "Paracetamol 500 mg when he has a headache.", "seg_ids": ["S008"]},
+                    {"field": "plan", "text": "Amoxicillin 500 mg three times a day.", "seg_ids": ["S011"]}], []  # not said
+
+        def close(self):
+            pass
+
+    run_module.run([case], out, transcript="reference", stages=["notes"], make_writer=Writer, log=lambda *_: None)
+    m = score_module.score(EXAMPLE, out, BACKEND)
+    assert m["groups"]["all"]["notes"]["lines_server_warns"] == 1
+    sheet = (out / score_module.LINE_SHEET).read_text(encoding="utf-8-sig")
+    assert "server warns: 500 mg, 3, Amoxicillin" in sheet

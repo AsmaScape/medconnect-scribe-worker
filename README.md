@@ -9,7 +9,10 @@ work (outgoing HTTPS only, with a secret worker token), and sends back:
   alerts reach the doctor within about a minute of something being said;
 - **at the end**: the rest of the transcript, **draft notes and a summary** from a local model
   (Qwen3-4B-Instruct, GGUF, llama.cpp; each line citing the transcript lines it came from), and
-  the model's **red-flag suggestions** (it catches indirect phrasings the rules miss).
+  the model's **red-flag suggestions** (it catches indirect phrasings the rules miss);
+- **optionally, also at the end**: a **final transcript**, the whole recording transcribed again
+  by a more accurate, slower speech model (`FINAL_WHISPER_MODEL_DIR`, large-v3-turbo). The notes
+  are written from it and cite it; the live lines and their alerts stay as they were.
 
 The red-flag rules themselves live on the server (medconnect-backend, app/data/clinical/), so
 they work even when this worker's model fails; the doctor's panel says plainly when this worker
@@ -29,9 +32,29 @@ the transcript once the doctor has reviewed the notes (or after 24 hours).
 | `evaluation/` | Measures quality on a recorded test set: speech-to-text errors, note facts, red flags (see `evaluation/README.md`) |
 | `tests/` | `python -m pytest tests` (live window logic, the evaluation tool; no models needed) |
 
-Memory: on a 4 GB machine only one model fits at a time. The speech model stays loaded while calls
-are recorded and is released before the note model loads; a long final job delays live work for
-other calls until it finishes. A bigger machine (8 vCPU / 16 GB) can run `LIVE_LLM=1`.
+Memory: on a 4 GB machine only one big model fits at a time. The speech model stays loaded while
+calls are recorded and is released before the note model loads; writing the notes delays live work
+for other calls until it finishes. A bigger machine (8 vCPU / 16 GB) can run `LIVE_LLM=1`.
+
+**Final transcript** (optional). In our FLEURS test (read speech, about 9 minutes) large-v3-turbo
+had 14% word errors against small's 24% (Urdu 20% against 34%, mixed 12% against 24%, English
+about the same), but it took about 1.3 x the audio's length on 2 vCPUs and 2 GB of memory. So the
+notes of a 10-minute call arrive about 13 minutes later. To switch it on:
+
+```bash
+venv/bin/python download_models.py --final     # models/faster-whisper-large-v3-turbo (1.6 GB)
+# in .env:
+FINAL_WHISPER_MODEL_DIR=models/faster-whisper-large-v3-turbo
+```
+
+- **Limit:** `FINAL_MAX_SECONDS` (default 1200) caps it. A recording it wouldn't finish in time
+  (at `FINAL_X_REAL_TIME`, default 1.3) is skipped, and a pass that runs past the limit is given up.
+  The notes then come from the live transcript.
+- **Live calls first:** between stretches of speech it hands over to any call waiting to be
+  transcribed. The live speech model stays loaded beside it (about 2.8 GB together).
+- **Server:** the backend must have the `scribe_segments.final` column (migration `d4a8f1c3e9b2`)
+  before this is switched on; an older backend ignores the final lines and marks the notes citing
+  them unsupported.
 
 ## Set up (Ubuntu)
 

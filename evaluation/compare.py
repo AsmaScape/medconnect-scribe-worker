@@ -26,6 +26,7 @@ ROWS = [
     ("Notes: facts found (marked)", "groups.{c}.notes.person_recall", "higher", True),
     ("Notes: lines supported (marked)", "groups.{c}.notes.person_supported", "higher", True),
     ("Notes: lines with automatic issues", "groups.{c}.notes.lines_with_issues", "lower", False),
+    ("Notes: lines the server warns about", "groups.{c}.notes.lines_server_warns", "lower", False),
     ("Notes: lines in fields nobody discussed", "groups.{c}.notes.lines_in_fields_not_discussed", "lower", False),
     ("Red flags (rules): recall", "flags.rules.recall", "higher", True),
     ("Red flags (rules): precision", "flags.rules.precision", "higher", True),

@@ -103,8 +103,9 @@ def settings(transcript: str, asr_mode: str, stages: list[str], categories: dict
         "asr_model": Path(whisper).name if transcript == "asr" else None,
         "note_model": Path(note_model).name if "notes" in stages or "flags" in stages else None,
         "asr_settings": {k: getattr(asr_module, k) for k in ("DROP_NO_SPEECH", "DROP_LOGPROB", "LOW_LOGPROB", "LOW_NO_SPEECH",
-                                                            "HOLD_MS", "MAX_WINDOW_MS", "LANGUAGE_SURE_SECONDS", "ECHO_SIMILARITY")},
-        "note_context": notes_module.CONTEXT,
+                                                            "HOLD_MS", "MAX_WINDOW_MS", "LANGUAGE_SURE_SECONDS", "ECHO_SIMILARITY",
+                                                            "MIN_SILENCE_MS", "SPEECH_PAD_MS", "JOIN_GAP_S", "MAX_STRETCH_S")},
+        "note_context": notes_module.context_size(),
         "flag_categories": sorted(categories),
     }
 
