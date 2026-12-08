@@ -169,3 +169,106 @@ def test_the_worker_hands_over_to_every_waiting_live_call_and_survives_a_network
 def test_no_final_model_means_no_final_pass():
     w = bare_worker(final_dir=None)
     assert w.final_pass(audio(1), audio(1), True) is None
+
+
+# ---- split: live work on its own thread (LIVE_THREADS)
+
+class FakeHttp:
+    def __init__(self):
+        self.posts = []
+
+    def get(self, url):
+        return SimpleNamespace(content=b"piece", raise_for_status=lambda: None)
+
+    def post(self, url, json=None):
+        self.posts.append(url)
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {})
+
+
+def job_worker(monkeypatch, live_threads):
+    """A worker (no server, no models) that records which speech models it used for a finished call."""
+    made, calls = [], []
+
+    class Model:
+        def __init__(self, model_dir, threads):
+            self.threads, self.closed = threads, False
+            made.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(worker, "SpeechToText", Model)
+
+    def finish(stt, note_model, threads, pieces, content_type, *, release_stt, final_pass, **kw):
+        calls.append({"stt": stt, "threads": threads, "released": release_stt})
+        return {"segments": [], "final_segments": [], "items": [], "flags": []}, {
+            "note_problems": [], "audio_s": 60, "stereo": True, "live_lines": 0, "new_lines": 0, "final_lines": 0,
+            "speech_to_text_s": 1, "final_s": 0, "notes_s": 1}
+
+    monkeypatch.setattr(worker, "finish", finish)
+    w = bare_worker(live_on=True, live_threads=live_threads, threads=6, whisper_dir="small", note_model="n.gguf",
+                    note_name="n", asr_name="small", final_name=None, final_dir=None, http=FakeHttp(),
+                    _stt=None, _writer=None, live={}, _live_lock=worker.threading.Lock())
+    w.live_http = FakeHttp() if live_threads else w.http
+    return w, made, calls
+
+
+JOB = {"session_id": 7, "attempt": 1, "chunk_seqs": [0], "content_type": "audio/webm"}
+
+
+def test_split_a_finished_call_gets_its_own_speech_model_and_leaves_the_live_ones_loaded(monkeypatch):
+    w, made, calls = job_worker(monkeypatch, live_threads=2)
+    live_model = w.stt()
+    assert live_model.threads == 2  # (the live share of the CPU)
+    w.process(JOB)
+    own = calls[0]["stt"]
+    assert own is not live_model and own.threads == 6 and own.closed
+    calls[0]["released"]()  # what finish() calls before the note model loads
+    assert w._stt is live_model and not live_model.closed  # calls in progress keep theirs
+    assert w.http.posts == ["/internal/scribe/jobs/7/result"] and w.live_http.posts == []
+
+
+def test_one_at_a_time_a_finished_call_uses_the_live_model_and_releases_it_for_the_notes(monkeypatch):
+    w, made, calls = job_worker(monkeypatch, live_threads=0)
+    w.process(JOB)
+    assert calls[0]["stt"] is made[0] and made[0].threads == 6 and len(made) == 1
+    calls[0]["released"]()
+    assert w._stt is None and made[0].closed
+
+
+def test_split_the_final_pass_does_not_hand_over_to_live_calls(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(worker, "final_transcript", lambda *a, live_first=None, **kw: seen.setdefault("lf", live_first))
+    for live_threads, handover in ((2, False), (0, True)):
+        seen.clear()
+        w = bare_worker(final_dir="turbo", threads=6, final_max_s=1200, final_rate=1.3, live_on=True,
+                        live_threads=live_threads)
+        w.final_pass(audio(1), audio(1), True)
+        assert (seen["lf"] is not None) == handover
+
+
+def test_split_needs_live_on():
+    assert bare_worker(live_on=True, live_threads=2).split
+    assert not bare_worker(live_on=False, live_threads=2).split
+    assert not bare_worker(live_on=True, live_threads=0).split
+
+
+def test_the_live_thread_survives_errors_and_stops_when_the_server_has_no_live_transcription(monkeypatch):
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda s: None))
+    w = bare_worker(live_on=True, live_threads=2, live_llm=False, live_poll=5, live={}, _stt=None,
+                    _last_live=0.0, _live_lock=worker.threading.Lock())
+    steps = iter(["work", "network", "bug", "idle", "off"])
+
+    def once():
+        step = next(steps)
+        if step == "network":
+            raise httpx.ConnectError("no route")
+        if step == "bug":
+            raise ValueError("unexpected")
+        if step == "off":
+            w.live_on = False  # (a 404 from an older server)
+        return step == "work"
+
+    w.run_live_once = once
+    w.run_live()  # returns: live transcription is off
+    assert next(steps, "done") == "done"

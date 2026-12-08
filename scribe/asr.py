@@ -86,7 +86,7 @@ class SpeechToText:
         return "en" if p.get("en", 0.0) > p.get("ur", 0.0) + p.get("hi", 0.0) else "ur"
 
     def close(self) -> None:
-        del self.model
+        self.model = None  # (twice is fine)
         gc.collect()
 
     def _lines(self, audio: np.ndarray, speaker: str, *, offset_ms: int = 0, languages: dict | None = None,

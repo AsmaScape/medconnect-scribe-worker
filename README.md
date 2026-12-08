@@ -25,7 +25,7 @@ the transcript once the doctor has reviewed the notes (or after 24 hours).
 
 | Path | What |
 |---|---|
-| `worker.py` | The polling loop: live windows first, then finished recordings; `--file` / `--live-file` tests |
+| `worker.py` | The polling loop: live windows first, then finished recordings (or both side by side, `LIVE_THREADS`); `--file` / `--live-file` tests |
 | `scribe/audio.py` | Joins the 30 s pieces, decodes them (ffmpeg), splits the two channels |
 | `scribe/asr.py` | Speech to text per channel (whole recording or a live window), low-confidence marking, echo removal, numbering |
 | `scribe/notes.py` | Draft notes and summary, and red-flag suggestions, with the local model |
@@ -34,7 +34,22 @@ the transcript once the doctor has reviewed the notes (or after 24 hours).
 
 Memory: on a 4 GB machine only one big model fits at a time. The speech model stays loaded while
 calls are recorded and is released before the note model loads; writing the notes delays live work
-for other calls until it finishes. A bigger machine (8 vCPU / 16 GB) can run `LIVE_LLM=1`.
+for other calls until it finishes.
+
+**A bigger machine** (8 vCPU / 16 GB) runs live and after-call work side by side, so a call in
+progress never waits for another call's notes:
+
+```bash
+# in .env (8 vCPU / 16 GB):
+THREADS=6            # finished calls: the final pass, the notes, the AI flags
+LIVE_THREADS=2       # live work on its own thread, with its own models
+NOTE_CONTEXT=8192    # fewer split notes
+LIVE_LLM=1           # the AI model's red flags during the call too
+```
+
+With all of it on, an estimated 9 GB is in use at the busiest moment (the live speech and note
+models, plus the after-call note model; the after-call speech models are released first). Unset `LIVE_THREADS` (or 0) to go back to one
+thing at a time.
 
 **Final transcript** (optional). In our FLEURS test (read speech, about 9 minutes) large-v3-turbo
 had 14% word errors against small's 24% (Urdu 20% against 34%, mixed 12% against 24%, English
@@ -51,7 +66,8 @@ FINAL_WHISPER_MODEL_DIR=models/faster-whisper-large-v3-turbo
   (at `FINAL_X_REAL_TIME`, default 1.3) is skipped, and a pass that runs past the limit is given up.
   The notes then come from the live transcript.
 - **Live calls first:** between stretches of speech it hands over to any call waiting to be
-  transcribed. The live speech model stays loaded beside it (about 2.8 GB together).
+  transcribed. The live speech model stays loaded beside it (about 2.8 GB together). With
+  `LIVE_THREADS` set, live work runs beside it instead, on its own CPU threads.
 - **Server:** the backend must have the `scribe_segments.final` column (migration `d4a8f1c3e9b2`)
   before this is switched on; an older backend ignores the final lines and marks the notes citing
   them unsupported.

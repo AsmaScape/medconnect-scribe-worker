@@ -16,10 +16,16 @@ Asks MedConnect for work (outgoing HTTPS only, with the worker token):
   them. It is skipped when it wouldn't finish within FINAL_MAX_SECONDS, and given up if it runs
   past that; the notes then come from the live transcript as before.
 
-Live work goes first (it's time-critical): between stretches of speech the final pass hands over
-to any call waiting to be transcribed. Models in memory: the live speech model stays loaded while
-calls are being recorded (and during the final pass, beside the final model: about 2.8 GB
-together), and both are released before the note model loads.
+Live work goes first (it's time-critical). Two ways to run:
+
+- one at a time (LIVE_THREADS unset or 0; a 2-vCPU, 4 GB machine): between stretches of speech
+  the final pass hands over to any call waiting to be transcribed, but while the notes are being
+  written, calls in progress wait. Models in memory: the live speech model stays loaded while
+  calls are being recorded (and during the final pass, beside the final model: about 2.8 GB
+  together), and both are released before the note model loads.
+- split (LIVE_THREADS=n, a bigger machine, e.g. 8 vCPU / 16 GB with THREADS=6 LIVE_THREADS=2):
+  live work runs on its own thread with its own models and n CPU threads, so it never waits for
+  a finished call; the finished calls get THREADS CPU threads and their own models.
 
 Settings come from the environment (see .env.example). Run:
 
@@ -34,6 +40,7 @@ import argparse
 import logging
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -189,6 +196,8 @@ class Worker:
         self.live_poll = float(_env("LIVE_POLL_SECONDS", "5"))
         self.live_on = os.environ.get("LIVE", "1") != "0"
         self.live_llm = os.environ.get("LIVE_LLM", "0") == "1"
+        # Live work on its own thread with this many CPU threads (0: one thing at a time).
+        self.live_threads = int(os.environ.get("LIVE_THREADS", "0") or 0)
         self.asr_name = _env("ASR_MODEL_NAME", f"faster-whisper:{Path(self.whisper_dir).name}:int8")
         self.final_dir = os.environ.get("FINAL_WHISPER_MODEL_DIR") or None
         self.final_max_s = float(os.environ.get("FINAL_MAX_SECONDS", str(FINAL_MAX_SECONDS)))
@@ -196,26 +205,43 @@ class Worker:
         self.final_name = (os.environ.get("FINAL_ASR_MODEL_NAME") or f"faster-whisper:{Path(self.final_dir).name}:int8"
                            if self.final_dir else None)
         self.note_name = _env("NOTE_MODEL_NAME", Path(self.note_model).stem)
-        self.http = httpx.Client(
+        self.http = self._client()
+        # (each thread its own connection)
+        self.live_http = self._client() if self.split else self.http
+        self._stt: SpeechToText | None = None  # the live speech model
+        self._writer: NoteWriter | None = None  # live AI flags only (LIVE_LLM=1)
+        self.live: dict[int, LiveSession] = {}
+        self._live_lock = threading.Lock()  # (self.live, when split)
+        self._last_live = 0.0
+        self._last_final_claim = 0.0
+
+    def _client(self) -> httpx.Client:
+        return httpx.Client(
             base_url=self.api,
             headers={"Authorization": f"Bearer {self.token}", "User-Agent": "medconnect-scribe-worker",
                      "X-Worker-Version": VERSION},
             timeout=httpx.Timeout(60.0, connect=15.0),
         )
-        self._stt: SpeechToText | None = None
-        self._writer: NoteWriter | None = None  # live AI flags only (LIVE_LLM=1)
-        self.live: dict[int, LiveSession] = {}
-        self._last_live = 0.0
-        self._last_final_claim = 0.0
+
+    @property
+    def split(self) -> bool:
+        """Live work on its own thread (LIVE_THREADS > 0)."""
+        return self.live_on and self.live_threads > 0
+
+    @property
+    def _live_cpu(self) -> int:
+        return self.live_threads if self.split else self.threads
 
     # ---- models
 
     def stt(self) -> SpeechToText:
+        """The live speech model (one at a time: also the finished calls' one)."""
         if self._stt is None:
-            self._stt = SpeechToText(self.whisper_dir, self.threads)
+            self._stt = SpeechToText(self.whisper_dir, self._live_cpu)
         return self._stt
 
     def release_stt(self) -> None:
+        """The live models (one at a time: to make room for the note model)."""
         if self._stt is not None:
             self._stt.close()
             self._stt = None
@@ -225,11 +251,12 @@ class Worker:
 
     # ---- downloads
 
-    def _pieces(self, sid: int, seqs: list[int], cache: dict[int, bytes] | None = None) -> list[bytes]:
+    def _pieces(self, sid: int, seqs: list[int], cache: dict[int, bytes] | None = None,
+                http: httpx.Client | None = None) -> list[bytes]:
         cache = cache if cache is not None else {}
         for seq in seqs:
             if seq not in cache:
-                r = self.http.get(f"/internal/scribe/jobs/{sid}/chunks/{seq}")
+                r = (http or self.http).get(f"/internal/scribe/jobs/{sid}/chunks/{seq}")
                 r.raise_for_status()
                 cache[seq] = r.content
         return [cache[s] for s in sorted(seqs)]
@@ -237,7 +264,7 @@ class Worker:
     # ---- live
 
     def claim_live(self) -> dict | None:
-        r = self.http.post("/internal/scribe/live/claim")
+        r = self.live_http.post("/internal/scribe/live/claim")
         if r.status_code == 404:  # an older server without live transcription
             self.live_on = False
             return None
@@ -247,9 +274,10 @@ class Worker:
     def process_live(self, job: dict) -> None:
         sid = job["session_id"]
         t0 = time.monotonic()
-        state = self.live.setdefault(sid, LiveSession(job["content_type"]))
-        state.touched = time.monotonic()
-        pieces = self._pieces(sid, job["chunk_seqs"], state.pieces)
+        with self._live_lock:
+            state = self.live.setdefault(sid, LiveSession(job["content_type"]))
+            state.touched = time.monotonic()
+        pieces = self._pieces(sid, job["chunk_seqs"], state.pieces, self.live_http)
         doctor, patient, stereo = load_channels(pieces, job["content_type"])
         end_ms = len(doctor) * 1000 // SAMPLE_RATE
         start_ms = job["live_until_ms"]
@@ -269,8 +297,8 @@ class Worker:
             self._live_flags(sid, state, job.get("flag_categories") or DEFAULT_CATEGORIES)
 
     def _send_live(self, sid: int, segments: list[dict], live_seq: int, until: int) -> list[str]:
-        r = self.http.post(f"/internal/scribe/live/{sid}/segments",
-                           json={"segments": segments, "live_seq": live_seq, "live_until_ms": until})
+        r = self.live_http.post(f"/internal/scribe/live/{sid}/segments",
+                                json={"segments": segments, "live_seq": live_seq, "live_until_ms": until})
         if r.status_code == 409:
             log.info("live %s: no longer live (stopped or deleted)", sid)
             return []
@@ -278,16 +306,18 @@ class Worker:
         return r.json()["seg_ids"]
 
     def _live_flags(self, sid: int, state: LiveSession, categories: dict) -> None:
+        t0 = time.monotonic()
         if self._writer is None:
-            self._writer = NoteWriter(self.note_model, self.threads)
+            self._writer = NoteWriter(self.note_model, self._live_cpu)
         recent = state.lines[-40:]
         flags, problems = suggest_flags(self._writer, recent, categories)
         if problems:
             log.warning("live %s: AI flag problems: %s", sid, "; ".join(problems))
         if flags:
-            r = self.http.post(f"/internal/scribe/live/{sid}/flags", json={"flags": flags})
+            r = self.live_http.post(f"/internal/scribe/live/{sid}/flags", json={"flags": flags})
             if r.status_code not in (200, 409):
                 r.raise_for_status()
+        log.info("live %s: AI flags on %d lines -> %d in %.1f s", sid, len(recent), len(flags), time.monotonic() - t0)
 
     def run_live_once(self) -> bool:
         if not self.live_on:
@@ -304,6 +334,30 @@ class Worker:
             log.warning("live %s: HTTP %s", job["session_id"], e.response.status_code)
         return True
 
+    def _tidy_live(self) -> None:
+        now = time.monotonic()
+        with self._live_lock:
+            for sid in [s for s, st in self.live.items() if now - st.touched > 30 * 60]:
+                del self.live[sid]  # (a call that ended long ago without a final job reaching us)
+        if self._stt is not None and now - self._last_live > LIVE_IDLE_RELEASE:
+            self.release_stt()
+
+    def run_live(self) -> None:
+        """The live thread (split): calls in progress, never waiting for a finished one."""
+        log.info("live: own thread, %d CPU threads%s", self.live_threads, ", with AI flags" if self.live_llm else "")
+        while self.live_on:
+            try:
+                if not self.run_live_once():
+                    self._tidy_live()
+                    time.sleep(self.live_poll)
+            except httpx.HTTPError as e:
+                log.warning("live: can't reach MedConnect (%s); retrying", type(e).__name__)
+                time.sleep(max(self.live_poll, 30))
+            except Exception:  # noqa: BLE001 — keep live transcription going for the next window
+                log.exception("live: unexpected error")
+                time.sleep(max(self.live_poll, 30))
+        log.info("live: off (the server has no live transcription)")
+
     # ---- the end of a consultation
 
     def _live_first(self) -> None:
@@ -318,7 +372,7 @@ class Worker:
         if not self.final_dir:
             return None
         return final_transcript(self.final_dir, self.threads, doctor, patient, stereo, max_seconds=self.final_max_s,
-                                x_real_time=self.final_rate, live_first=self._live_first)
+                                x_real_time=self.final_rate, live_first=None if self.split else self._live_first)
 
     def claim(self) -> dict | None:
         r = self.http.post("/internal/scribe/jobs/claim")
@@ -334,15 +388,25 @@ class Worker:
     def process(self, job: dict) -> None:
         sid = job["session_id"]
         t0 = time.monotonic()
-        state = self.live.pop(sid, None)
+        with self._live_lock:
+            state = self.live.pop(sid, None)
         pieces = self._pieces(sid, job["chunk_seqs"], state.pieces if state else None)
         log.info("job %s (attempt %s): %d pieces, %d KB, %d live lines", sid, job["attempt"], len(pieces),
                  sum(map(len, pieces)) // 1024, len(job.get("transcript") or []))
-        result, timings = finish(
-            self.stt(), self.note_model, self.threads, pieces, job["content_type"],
-            live_until_ms=job.get("live_until_ms", 0), transcript=job.get("transcript") or [],
-            categories=job.get("flag_categories"), release_stt=self.release_stt, final_pass=self.final_pass,
-        )
+        if self.split:  # (its own speech model; the live ones stay for the calls in progress)
+            stt = SpeechToText(self.whisper_dir, self.threads)
+            release = stt.close
+        else:
+            stt, release = self.stt(), self.release_stt
+        try:
+            result, timings = finish(
+                stt, self.note_model, self.threads, pieces, job["content_type"],
+                live_until_ms=job.get("live_until_ms", 0), transcript=job.get("transcript") or [],
+                categories=job.get("flag_categories"), release_stt=release, final_pass=self.final_pass,
+            )
+        finally:
+            if self.split:
+                stt.close()  # (also when it failed before the notes)
         if timings["note_problems"]:
             log.warning("job %s: note model problems: %s", sid, "; ".join(timings["note_problems"]))
         log.info("job %s: %s s of audio (%s): %d live + %d new lines, %d final lines, %d note items, %d AI flags; "
@@ -388,26 +452,23 @@ class Worker:
             self._fail(job, f"{type(e).__name__}", retry=True)
         return True
 
-    def _tidy(self) -> None:
-        now = time.monotonic()
-        for sid in [s for s, st in self.live.items() if now - st.touched > 30 * 60]:
-            del self.live[sid]  # (a call that ended long ago without a final job reaching us)
-        if self._stt is not None and now - self._last_live > LIVE_IDLE_RELEASE:
-            self.release_stt()
-
     def run(self) -> None:
-        log.info("polling %s (live every %.0f s%s, finished recordings every %.0f s, %d threads)", self.api,
-                 self.live_poll, ", with AI flags" if self.live_llm else "", self.poll, self.threads)
+        log.info("polling %s (live every %.0f s%s%s, finished recordings every %.0f s, %d threads)", self.api,
+                 self.live_poll, ", with AI flags" if self.live_llm else "",
+                 f", on its own thread with {self.live_threads} threads" if self.split else "", self.poll, self.threads)
+        if self.split:
+            threading.Thread(target=self.run_live, name="live", daemon=True).start()
         while True:
             try:
-                if self.run_live_once():
+                if not self.split and self.run_live_once():
                     continue
                 if time.monotonic() - self._last_final_claim >= self.poll:
                     self._last_final_claim = time.monotonic()
                     if self.run_once():
                         continue
-                self._tidy()
-                time.sleep(self.live_poll if self.live_on else self.poll)
+                if not self.split:
+                    self._tidy_live()
+                time.sleep(self.poll if self.split or not self.live_on else self.live_poll)
             except httpx.HTTPError as e:
                 log.warning("can't reach MedConnect (%s); retrying", type(e).__name__)
                 time.sleep(max(self.poll, 30))
